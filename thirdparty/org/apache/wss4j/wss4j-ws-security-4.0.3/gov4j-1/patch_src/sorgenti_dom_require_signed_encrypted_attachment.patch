@@ -1,0 +1,370 @@
+diff -Naur wss4j-4.0.3-orig/ws-security-dom/src/main/java/org/apache/wss4j/dom/util/SignatureUtils.java wss4j-4.0.3/ws-security-dom/src/main/java/org/apache/wss4j/dom/util/SignatureUtils.java
+--- wss4j-4.0.3/ws-security-dom/src/main/java/org/apache/wss4j/dom/util/SignatureUtils.java	2026-11-10 13:43:24.000000000 +0100
++++ wss4j-4.0.3/ws-security-dom/src/main/java/org/apache/wss4j/dom/util/SignatureUtils.java	2026-11-26 08:23:15.435020863 +0100
+@@ -25,6 +25,7 @@
+ import java.util.Set;
+ 
+ import org.apache.wss4j.common.ext.WSSecurityException;
++import org.apache.wss4j.common.util.XMLUtils;
+ import org.apache.wss4j.dom.WSConstants;
+ import org.apache.wss4j.dom.WSDataRef;
+ import org.apache.wss4j.dom.WSDocInfo;
+@@ -70,6 +71,86 @@
+     }
+ 
+     /**
++     * Verifica che un elemento EncryptedData sia protetto da una firma gia' verificata, prima di decifrarlo
++     * (opzione 'requireSignedEncryptedDataElements').
++     *
++     * Per un EncryptedData che cifra un attachment (Type 'Attachment-Content-Only' o 'Attachment-Complete')
++     * il testo cifrato non si trova nell'EncryptedData ma nell'attachment indicato dal CipherReference:
++     * l'EncryptedData e' considerato protetto se una firma gia' verificata contiene un riferimento
++     * (WSDataRef di tipo attachment) allo stesso attachment, poiche' la firma copre il contenuto cifrato
++     * dell'attachment. In tutti gli altri casi viene applicata la verifica di {@link #verifySignedElement}.
++     */
++    public static void verifySignedEncryptedData(Element encryptedData, List<WSSecurityEngineResult> signedResults)
++        throws WSSecurityException {
++        String attachmentId = getEncryptedAttachmentId(encryptedData);
++        if (attachmentId != null && isAttachmentSigned(attachmentId, signedResults)) {
++            return;
++        }
++        verifySignedElement(encryptedData, signedResults);
++    }
++
++    /**
++     * Restituisce l'identificativo dell'attachment cifrato dall'EncryptedData, o null se l'EncryptedData
++     * non cifra un attachment
++     */
++    private static String getEncryptedAttachmentId(Element encryptedData) {
++        String type = encryptedData.getAttributeNS(null, "Type");
++        if (!WSConstants.SWA_ATTACHMENT_ENCRYPTED_DATA_TYPE_CONTENT_ONLY.equals(type)
++            && !WSConstants.SWA_ATTACHMENT_ENCRYPTED_DATA_TYPE_COMPLETE.equals(type)) {
++            return null;
++        }
++        Element cipherData = XMLUtils.getDirectChildElement(encryptedData, "CipherData", WSConstants.ENC_NS);
++        if (cipherData == null) {
++            return null;
++        }
++        Element cipherReference = XMLUtils.getDirectChildElement(cipherData, "CipherReference", WSConstants.ENC_NS);
++        if (cipherReference == null) {
++            return null;
++        }
++        return getAttachmentId(cipherReference.getAttributeNS(null, "URI"));
++    }
++
++    /**
++     * Indica se tra le firme gia' verificate esiste un riferimento all'attachment indicato
++     */
++    private static boolean isAttachmentSigned(String attachmentId, List<WSSecurityEngineResult> signedResults) {
++        if (signedResults == null) {
++            return false;
++        }
++        for (WSSecurityEngineResult signedResult : signedResults) {
++            @SuppressWarnings("unchecked")
++            List<WSDataRef> dataRefs =
++                (List<WSDataRef>)signedResult.get(WSSecurityEngineResult.TAG_DATA_REF_URIS);
++            if (dataRefs == null) {
++                continue;
++            }
++            for (WSDataRef dataRef : dataRefs) {
++                if (dataRef.isAttachment() && attachmentId.equals(getAttachmentId(dataRef.getWsuId()))) {
++                    return true;
++                }
++            }
++        }
++        return false;
++    }
++
++    /**
++     * Identificativo dell'attachment a partire dal riferimento 'cid:'
++     */
++    private static String getAttachmentId(String uri) {
++        if (uri == null) {
++            return null;
++        }
++        String id = uri.trim();
++        if (id.startsWith("cid:")) {
++            id = id.substring("cid:".length());
++        }
++        if (id.startsWith("<") && id.endsWith(">")) {
++            id = id.substring(1, id.length() - 1);
++        }
++        return id.isEmpty() ? null : id;
++    }
++
++    /**
+      * Get the List of inclusive prefixes from the DOM Element argument
+      */
+     public static List<String> getInclusivePrefixes(Element target, boolean excludeVisible) {
+diff -Naur wss4j-4.0.3-orig/ws-security-dom/src/main/java/org/apache/wss4j/dom/processor/EncryptedDataProcessor.java wss4j-4.0.3/ws-security-dom/src/main/java/org/apache/wss4j/dom/processor/EncryptedDataProcessor.java
+--- wss4j-4.0.3/ws-security-dom/src/main/java/org/apache/wss4j/dom/processor/EncryptedDataProcessor.java	2026-11-26 08:22:04.545009933 +0100
++++ wss4j-4.0.3/ws-security-dom/src/main/java/org/apache/wss4j/dom/processor/EncryptedDataProcessor.java	2026-11-26 08:23:15.435217383 +0100
+@@ -97,7 +97,7 @@
+         if (data.isRequireSignedEncryptedDataElements()) {
+             List<WSSecurityEngineResult> signedResults =
+                 data.getWsDocInfo().getResultsByTag(WSConstants.SIGN);
+-            SignatureUtils.verifySignedElement(elem, signedResults);
++            SignatureUtils.verifySignedEncryptedData(elem, signedResults);
+         }
+ 
+         SecretKey key = null;
+diff -Naur wss4j-4.0.3-orig/ws-security-dom/src/main/java/org/apache/wss4j/dom/processor/EncryptedKeyProcessor.java wss4j-4.0.3/ws-security-dom/src/main/java/org/apache/wss4j/dom/processor/EncryptedKeyProcessor.java
+--- wss4j-4.0.3/ws-security-dom/src/main/java/org/apache/wss4j/dom/processor/EncryptedKeyProcessor.java	2026-11-26 08:22:04.545122523 +0100
++++ wss4j-4.0.3/ws-security-dom/src/main/java/org/apache/wss4j/dom/processor/EncryptedKeyProcessor.java	2026-11-26 08:23:15.435137541 +0100
+@@ -841,7 +841,7 @@
+         if (encryptedDataElement != null && data.isRequireSignedEncryptedDataElements()) {
+             List<WSSecurityEngineResult> signedResults =
+                 docInfo.getResultsByTag(WSConstants.SIGN);
+-            SignatureUtils.verifySignedElement(encryptedDataElement, signedResults);
++            SignatureUtils.verifySignedEncryptedData(encryptedDataElement, signedResults);
+         }
+         //
+         // Prepare the SecretKey object to decrypt EncryptedData
+diff -Naur wss4j-4.0.3-orig/ws-security-dom/src/main/java/org/apache/wss4j/dom/processor/ReferenceListProcessor.java wss4j-4.0.3/ws-security-dom/src/main/java/org/apache/wss4j/dom/processor/ReferenceListProcessor.java
+--- wss4j-4.0.3/ws-security-dom/src/main/java/org/apache/wss4j/dom/processor/ReferenceListProcessor.java	2026-11-26 08:22:04.545238609 +0100
++++ wss4j-4.0.3/ws-security-dom/src/main/java/org/apache/wss4j/dom/processor/ReferenceListProcessor.java	2026-11-26 08:23:15.435184792 +0100
+@@ -124,7 +124,7 @@
+         if (encryptedDataElement != null && data.isRequireSignedEncryptedDataElements()) {
+             List<WSSecurityEngineResult> signedResults =
+                 data.getWsDocInfo().getResultsByTag(WSConstants.SIGN);
+-            SignatureUtils.verifySignedElement(encryptedDataElement, signedResults);
++            SignatureUtils.verifySignedEncryptedData(encryptedDataElement, signedResults);
+         }
+         //
+         // Prepare the SecretKey object to decrypt EncryptedData
+diff -Naur wss4j-4.0.3-orig/ws-security-dom/src/test/java/org/apache/wss4j/dom/message/RequireSignedEncryptedAttachmentTest.java wss4j-4.0.3/ws-security-dom/src/test/java/org/apache/wss4j/dom/message/RequireSignedEncryptedAttachmentTest.java
+--- wss4j-4.0.3/ws-security-dom/src/test/java/org/apache/wss4j/dom/message/RequireSignedEncryptedAttachmentTest.java	1970-01-01 01:00:00.000000000 +0100
++++ wss4j-4.0.3/ws-security-dom/src/test/java/org/apache/wss4j/dom/message/RequireSignedEncryptedAttachmentTest.java	2026-11-26 08:24:18.829006550 +0100
+@@ -0,0 +1,232 @@
++/**
++ * Licensed to the Apache Software Foundation (ASF) under one
++ * or more contributor license agreements. See the NOTICE file
++ * distributed with this work for additional information
++ * regarding copyright ownership. The ASF licenses this file
++ * to you under the Apache License, Version 2.0 (the
++ * "License"); you may not use this file except in compliance
++ * with the License. You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing,
++ * software distributed under the License is distributed on an
++ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
++ * KIND, either express or implied. See the License for the
++ * specific language governing permissions and limitations
++ * under the License.
++ */
++package org.apache.wss4j.dom.message;
++
++import java.io.ByteArrayInputStream;
++import java.io.ByteArrayOutputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.nio.charset.StandardCharsets;
++import java.util.Arrays;
++import java.util.Collections;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.UUID;
++
++import javax.crypto.KeyGenerator;
++import javax.crypto.SecretKey;
++
++import org.apache.wss4j.common.WSEncryptionPart;
++import org.apache.wss4j.common.crypto.Crypto;
++import org.apache.wss4j.common.crypto.CryptoFactory;
++import org.apache.wss4j.common.ext.Attachment;
++import org.apache.wss4j.common.ext.WSSecurityException;
++import org.apache.wss4j.common.util.AttachmentUtils;
++import org.apache.wss4j.common.util.KeyUtils;
++import org.apache.wss4j.common.util.SOAPUtil;
++import org.apache.wss4j.dom.WSConstants;
++import org.apache.wss4j.dom.common.KeystoreCallbackHandler;
++import org.apache.wss4j.dom.engine.WSSConfig;
++import org.apache.wss4j.dom.engine.WSSecurityEngine;
++import org.apache.wss4j.dom.handler.RequestData;
++import org.apache.wss4j.dom.util.WSSecurityUtil;
++import org.junit.jupiter.api.Test;
++import org.w3c.dom.Document;
++import org.w3c.dom.Element;
++import org.w3c.dom.Node;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertNotNull;
++import static org.junit.jupiter.api.Assertions.assertTrue;
++import static org.junit.jupiter.api.Assertions.fail;
++
++/**
++ * Verifica dell'opzione 'requireSignedEncryptedDataElements' su messaggi con attachment cifrati (SwA).
++ *
++ * Con l'opzione abilitata un EncryptedData viene decifrato solo se e' protetto da una firma gia' verificata.
++ * Per un attachment cifrato l'EncryptedData si trova nell'header wsse:Security e il testo cifrato nell'attachment:
++ * l'EncryptedData e' considerato protetto se la firma contiene un riferimento all'attachment (cifratura seguita
++ * dalla firma, con la firma che precede gli elementi di cifratura nell'header).
++ */
++public class RequireSignedEncryptedAttachmentTest {
++
++    private static final String USER = "16c73ab6-b892-458f-abf5-2f875f74882e";
++    private static final String PASSWORD = "security";
++    private static final String SOAP11_ENV_NS = "http://schemas.xmlsoap.org/soap/envelope/";
++
++    private WSSecurityEngine secEngine = new WSSecurityEngine();
++    private Crypto crypto;
++
++    public RequireSignedEncryptedAttachmentTest() throws Exception {
++        WSSConfig.init();
++        crypto = CryptoFactory.getInstance();
++    }
++
++    /** Attachment cifrato in modalita' 'Attachment-Content-Only' e poi firmato: accettato */
++    @Test
++    public void testContentOnlyAttachmentEncryptedThenSigned() throws Exception {
++        Messaggio m = encryptThenSign("Content", true);
++        verifyAccepted(m);
++    }
++
++    /** Attachment cifrato in modalita' 'Attachment-Complete' e poi firmato: accettato */
++    @Test
++    public void testCompleteAttachmentEncryptedThenSigned() throws Exception {
++        Messaggio m = encryptThenSign("Element", true);
++        verifyAccepted(m);
++    }
++
++    /** Attachment cifrato ma non coperto dalla firma (firmato solo il Body): rifiutato con l'opzione, accettato senza */
++    @Test
++    public void testAttachmentEncryptedNotSigned() throws Exception {
++        Messaggio m = encryptThenSign("Content", false);
++        verifyRejected(m);
++
++        Messaggio m2 = encryptThenSign("Content", false);
++        RequestData reqData = getRequestData(m2, false);
++        assertNotNull(secEngine.processSecurityHeader(WSSecurityUtil.getSecurityHeader(m2.doc, null), reqData));
++    }
++
++    /** Elemento di cifratura spostato prima della firma: la decifratura avverrebbe prima della verifica, rifiutato */
++    @Test
++    public void testEncryptedKeyBeforeSignature() throws Exception {
++        Messaggio m = encryptThenSign("Content", true);
++        Element security = WSSecurityUtil.getSecurityHeader(m.doc, null);
++        Element signature = getChild(security, WSConstants.SIG_NS, "Signature");
++        Element encryptedKey = getChild(security, WSConstants.ENC_NS, "EncryptedKey");
++        assertNotNull(signature);
++        assertNotNull(encryptedKey);
++        security.removeChild(encryptedKey);
++        security.insertBefore(encryptedKey, signature);
++        verifyRejected(m);
++    }
++
++    private static final class Messaggio {
++        private Document doc;
++        private List<Attachment> attachments;
++    }
++
++    private Messaggio encryptThenSign(String attachmentEncryptionModifier, boolean signAttachment) throws Exception {
++        Document doc = SOAPUtil.toSOAPPart(SOAPUtil.SAMPLE_SOAP_MSG);
++        WSSecHeader secHeader = new WSSecHeader(doc);
++        secHeader.insertSecurityHeader();
++
++        WSSecEncrypt encrypt = new WSSecEncrypt(secHeader);
++        encrypt.setUserInfo(USER, PASSWORD);
++        encrypt.setKeyIdentifierType(WSConstants.ISSUER_SERIAL);
++        encrypt.getParts().add(new WSEncryptionPart("Body", SOAP11_ENV_NS, "Content"));
++        encrypt.getParts().add(new WSEncryptionPart("cid:Attachments", attachmentEncryptionModifier));
++
++        String attachmentId = UUID.randomUUID().toString();
++        Attachment attachment = new Attachment();
++        attachment.setMimeType("text/xml");
++        attachment.addHeaders(getHeaders(attachmentId));
++        attachment.setId(attachmentId);
++        attachment.setSourceStream(new ByteArrayInputStream(SOAPUtil.SAMPLE_SOAP_MSG.getBytes(StandardCharsets.UTF_8)));
++
++        AttachmentCallbackHandler attachmentCallbackHandler =
++            new AttachmentCallbackHandler(Collections.singletonList(attachment));
++        encrypt.setAttachmentCallbackHandler(attachmentCallbackHandler);
++        List<Attachment> encryptedAttachments = attachmentCallbackHandler.getResponseAttachments();
++
++        KeyGenerator keyGen = KeyUtils.getKeyGenerator(WSConstants.AES_128);
++        SecretKey symmetricKey = keyGen.generateKey();
++        doc = encrypt.build(crypto, symmetricKey);
++
++        WSSecSignature signature = new WSSecSignature(secHeader);
++        signature.setUserInfo(USER, PASSWORD);
++        signature.getParts().add(new WSEncryptionPart("Body", SOAP11_ENV_NS, "Content"));
++        if (signAttachment) {
++            signature.getParts().add(new WSEncryptionPart("cid:Attachments", "Content"));
++        }
++        attachmentCallbackHandler = new AttachmentCallbackHandler(encryptedAttachments);
++        signature.setAttachmentCallbackHandler(attachmentCallbackHandler);
++        List<Attachment> signedAttachments = signAttachment
++            ? attachmentCallbackHandler.getResponseAttachments() : encryptedAttachments;
++        doc = signature.build(crypto);
++
++        Messaggio m = new Messaggio();
++        m.doc = doc;
++        m.attachments = signedAttachments;
++        return m;
++    }
++
++    private RequestData getRequestData(Messaggio m, boolean requireSignedEncryptedData) {
++        RequestData reqData = new RequestData();
++        reqData.setRequireSignedEncryptedDataElements(requireSignedEncryptedData);
++        reqData.setAttachmentCallbackHandler(new AttachmentCallbackHandler(m.attachments));
++        reqData.setSigVerCrypto(crypto);
++        reqData.setDecCrypto(crypto);
++        reqData.setCallbackHandler(new KeystoreCallbackHandler());
++        return reqData;
++    }
++
++    private void verifyAccepted(Messaggio m) throws Exception {
++        RequestData reqData = getRequestData(m, true);
++        AttachmentCallbackHandler attachmentCallbackHandler = (AttachmentCallbackHandler) reqData.getAttachmentCallbackHandler();
++        assertNotNull(secEngine.processSecurityHeader(WSSecurityUtil.getSecurityHeader(m.doc, null), reqData));
++
++        List<Attachment> responseAttachments = attachmentCallbackHandler.getResponseAttachments();
++        assertFalse(responseAttachments.isEmpty());
++        Attachment decrypted = responseAttachments.get(responseAttachments.size() - 1);
++        byte[] attachmentBytes = readInputStream(decrypted.getSourceStream());
++        assertTrue(Arrays.equals(attachmentBytes, SOAPUtil.SAMPLE_SOAP_MSG.getBytes(StandardCharsets.UTF_8)));
++    }
++
++    private void verifyRejected(Messaggio m) throws Exception {
++        try {
++            secEngine.processSecurityHeader(WSSecurityUtil.getSecurityHeader(m.doc, null), getRequestData(m, true));
++            fail("Expected failure: encrypted attachment not covered by a verified signature");
++        } catch (WSSecurityException e) {
++            assertEquals(WSSecurityException.ErrorCode.FAILED_CHECK, e.getErrorCode());
++        }
++    }
++
++    private static Element getChild(Element parent, String ns, String localName) {
++        for (Node n = parent.getFirstChild(); n != null; n = n.getNextSibling()) {
++            if (n instanceof Element && ns.equals(n.getNamespaceURI()) && localName.equals(n.getLocalName())) {
++                return (Element) n;
++            }
++        }
++        return null;
++    }
++
++    private Map<String, String> getHeaders(String attachmentId) {
++        Map<String, String> headers = new HashMap<>();
++        headers.put(AttachmentUtils.MIME_HEADER_CONTENT_DESCRIPTION, "Attachment");
++        headers.put(AttachmentUtils.MIME_HEADER_CONTENT_DISPOSITION, "attachment; filename=\"fname.ext\"");
++        headers.put(AttachmentUtils.MIME_HEADER_CONTENT_ID, "<attachment=" + attachmentId + ">");
++        headers.put(AttachmentUtils.MIME_HEADER_CONTENT_LOCATION, "http://ws.apache.org");
++        headers.put(AttachmentUtils.MIME_HEADER_CONTENT_TYPE, "text/xml; charset=UTF-8");
++        return headers;
++    }
++
++    private byte[] readInputStream(InputStream inputStream) throws IOException {
++        try (ByteArrayOutputStream byteArrayOutputStream = new ByteArrayOutputStream()) {
++            int read = 0;
++            byte[] buf = new byte[4096];
++            while ((read = inputStream.read(buf)) != -1) {
++                byteArrayOutputStream.write(buf, 0, read);
++            }
++            return byteArrayOutputStream.toByteArray();
++        }
++    }
++}

@@ -1,0 +1,40 @@
+Patch: sorgenti_dom_require_signed_encrypted_attachment.patch
+
+Estesa la gestione della seguente variabile agli attachment cifrati (SwA):
+
+requireSignedEncryptedDataElements [value: boolean, default false]: In ricezione, un elemento EncryptedData viene decifrato solo se è protetto da una firma
+                                   già verificata. Per un EncryptedData che cifra un attachment (Type 'Attachment-Content-Only' o 'Attachment-Complete')
+                                   l'elemento è considerato protetto se una firma già verificata contiene un riferimento allo stesso attachment
+                                   (stesso identificativo 'cid:' del CipherReference dell'EncryptedData).
+
+Motivazione:
+L'opzione 'requireSignedEncryptedDataElements' impedisce di decifrare contenuti non protetti dalla firma: con l'opzione abilitata, un messaggio
+in cui gli elementi di cifratura precedono la firma nell'header WS-Security, o privo di firma, viene rifiutato prima della decifratura.
+In questo modo il mittente non può ottenere, dall'errore restituito, informazioni sull'esito della decifratura di un testo cifrato alterato
+(es. padding non valido rispetto a contenuto decifrato non XML) con algoritmi in modalità CBC.
+La verifica originale richiede che l'elemento EncryptedData, o un suo antenato, sia firmato. Per gli attachment cifrati l'EncryptedData si trova
+nell'header WS-Security mentre il testo cifrato è il contenuto dell'attachment, protetto dalla firma tramite le trasformazioni SwA
+('Attachment-Content-Signature-Transform' o 'Attachment-Complete-Signature-Transform'): l'EncryptedData non risulta quindi firmato e i messaggi
+con attachment cifrati, anche se correttamente cifrati e poi firmati, vengono rifiutati con l'errore "Element [xenc:EncryptedData: null] is not signed".
+Senza la patch l'opzione non può essere abilitata sui riceventi che ricevono attachment cifrati.
+
+Sicurezza:
+Per default (proprietà non impostata o 'false') il comportamento resta invariato: la verifica non viene effettuata.
+Con la proprietà abilitata il comportamento resta invariato per gli EncryptedData che non cifrano attachment.
+Per un EncryptedData che cifra un attachment viene accettato solo un riferimento di firma di tipo attachment, presente tra le firme già verificate
+al momento della decifratura, che indica lo stesso attachment: la firma copre il testo cifrato dell'attachment, che non può quindi essere alterato
+senza che la verifica della firma fallisca prima della decifratura. Un attachment cifrato non coperto dalla firma, o un messaggio in cui gli
+elementi di cifratura precedono la firma, continua ad essere rifiutato.
+
+Classi modificate:
+- org.apache.wss4j.dom.util.SignatureUtils (nuovo metodo verifySignedEncryptedData)
+- org.apache.wss4j.dom.processor.EncryptedKeyProcessor
+- org.apache.wss4j.dom.processor.EncryptedDataProcessor
+- org.apache.wss4j.dom.processor.ReferenceListProcessor
+
+Test aggiunti:
+- org.apache.wss4j.dom.message.RequireSignedEncryptedAttachmentTest: attachment cifrato ('Attachment-Content-Only' e 'Attachment-Complete')
+  e poi firmato accettato con l'opzione abilitata; attachment cifrato non coperto dalla firma rifiutato con l'opzione abilitata e accettato senza;
+  messaggio con l'EncryptedKey spostato prima della firma rifiutato.
+
+La patch va applicata dopo le patch sorgenti_common.patch, sorgenti_common_saml.patch, sorgenti_dom.patch e sorgenti_dom_attachment_mimetype.patch (vedi README.compile).
