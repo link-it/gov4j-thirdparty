@@ -1,0 +1,11 @@
+--- apache-cxf-4.2.5-src/core/src/main/java/org/apache/cxf/common/jaxb/JAXBUtils.java
++++ apache-cxf-4.2.5-src/core/src/main/java/org/apache/cxf/common/jaxb/JAXBUtils.java
+@@ -1171,7 +1171,7 @@
+                 //this class doesn't exist in JAXB 2.2 so expected
+                 LOG.log(Level.FINER, "Failed to create " + simpleClassName);
+             } else {
+-                LOG.log(Level.INFO, "Failed to create " + simpleClassName);
++                LOG.log(Level.FINER, "Failed to create (INFO) " + simpleClassName);
+             }
+         }
+         return null;

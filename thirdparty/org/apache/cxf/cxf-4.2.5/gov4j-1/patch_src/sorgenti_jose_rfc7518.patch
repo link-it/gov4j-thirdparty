@@ -1,0 +1,611 @@
+--- apache-cxf-4.2.5-src/rt/rs/security/jose-parent/jose/src/main/java/org/apache/cxf/rs/security/jose/jwe/AbstractContentEncryptionAlgorithm.java
++++ apache-cxf-4.2.5-src/rt/rs/security/jose-parent/jose/src/main/java/org/apache/cxf/rs/security/jose/jwe/AbstractContentEncryptionAlgorithm.java
+@@ -53,25 +53,30 @@
+         final byte[] theCek;
+         synchronized (this) {
+             if (cek == null) {
+-                String algoJava = getAlgorithm().getJavaName();
+-                SecretKey secretKey = CryptoUtils.getSecretKey(AlgorithmUtils.stripAlgoProperties(algoJava),
+-                              getContentEncryptionKeySize(headers));
+-                theCek = secretKey.getEncoded();
++                theCek = generateContentEncryptionKey(headers);
+                 if (generateCekOnce) {
+                     cek = theCek;
+                 }
+-                // Clean the key after we're done with it
+-                try {
+-                    secretKey.destroy();
+-                } catch (DestroyFailedException e) {
+-                    // ignore
+-                }
+             } else {
+                 theCek = cek;
+             }
+         }
+         return theCek;
+     }
++    // gov4j: generazione della CEK estratta in un metodo, ridefinito per AES_CBC_HMAC_SHA2
++    protected byte[] generateContentEncryptionKey(JweHeaders headers) {
++        String algoJava = getAlgorithm().getJavaName();
++        SecretKey secretKey = CryptoUtils.getSecretKey(AlgorithmUtils.stripAlgoProperties(algoJava),
++                      getContentEncryptionKeySize(headers));
++        byte[] theCek = secretKey.getEncoded();
++        // Clean the key after we're done with it
++        try {
++            secretKey.destroy();
++        } catch (DestroyFailedException e) {
++            // ignore
++        }
++        return theCek;
++    }
+     public byte[] getInitVector() {
+         if (iv == null) {
+             return CryptoUtils.generateSecureRandomBytes(getIvSize() / 8);
+--- apache-cxf-4.2.5-src/rt/rs/security/jose-parent/jose/src/main/java/org/apache/cxf/rs/security/jose/jwe/AesCbcContentEncryptionAlgorithm.java
++++ apache-cxf-4.2.5-src/rt/rs/security/jose-parent/jose/src/main/java/org/apache/cxf/rs/security/jose/jwe/AesCbcContentEncryptionAlgorithm.java
+@@ -26,6 +26,7 @@
+ 
+ import org.apache.cxf.rs.security.jose.jwa.AlgorithmUtils;
+ import org.apache.cxf.rs.security.jose.jwa.ContentAlgorithm;
++import org.apache.cxf.rt.security.crypto.CryptoUtils;
+ 
+ public class AesCbcContentEncryptionAlgorithm extends AbstractContentEncryptionAlgorithm {
+ 
+@@ -67,6 +68,13 @@
+         return getFullCekKeySize(getAlgorithm().getJwaName()) * 8;
+     }
+ 
++    // gov4j: la CEK AES_CBC_HMAC_SHA2 (MAC_KEY || ENC_KEY, RFC 7518 5.2.2.1) non e' una chiave AES:
++    // con 384 e 512 bit il KeyGenerator AES di SunJCE la rifiuta. Viene generata come sequenza casuale.
++    @Override
++    protected byte[] generateContentEncryptionKey(JweHeaders headers) {
++        return CryptoUtils.generateSecureRandomBytes(getContentEncryptionKeySize(headers) / 8);
++    }
++
+     protected static int getFullCekKeySize(String algoJwt) {
+         return AES_CEK_SIZE_MAP.get(algoJwt);
+     }
+--- apache-cxf-4.2.5-src/rt/rs/security/jose-parent/jose/src/main/java/org/apache/cxf/rs/security/jose/jwe/AesCbcHmacJweEncryption.java
++++ apache-cxf-4.2.5-src/rt/rs/security/jose-parent/jose/src/main/java/org/apache/cxf/rs/security/jose/jwe/AesCbcHmacJweEncryption.java
+@@ -84,7 +84,10 @@
+         macState.mac.update(macState.al);
+         byte[] sig = macState.mac.doFinal();
+ 
+-        int authTagLen = DEFAULT_AUTH_TAG_LENGTH / 8;
++        // gov4j: il tag e' lungo T_LEN, pari alla meta' dell'output HMAC (RFC 7518, 5.2.3-5.2.5):
++        // 16 byte per A128CBC-HS256, 24 per A192CBC-HS384, 32 per A256CBC-HS512.
++        // Il valore fisso a 16 byte rendeva A192CBC-HS384 e A256CBC-HS512 non interoperabili.
++        int authTagLen = sig.length / 2;
+         byte[] authTag = new byte[authTagLen];
+         System.arraycopy(sig, 0, authTag, 0, authTagLen);
+         return authTag;
+--- apache-cxf-4.2.5-src/rt/rs/security/jose-parent/jose/src/main/java/org/apache/cxf/rs/security/jose/jwe/EcdhAesCbcContentEncryptionAlgorithm.java
++++ apache-cxf-4.2.5-src/rt/rs/security/jose-parent/jose/src/main/java/org/apache/cxf/rs/security/jose/jwe/EcdhAesCbcContentEncryptionAlgorithm.java
+@@ -0,0 +1,45 @@
++/**
++ * Licensed to the Apache Software Foundation (ASF) under one
++ * or more contributor license agreements. See the NOTICE file
++ * distributed with this work for additional information
++ * regarding copyright ownership. The ASF licenses this file
++ * to you under the Apache License, Version 2.0 (the
++ * "License"); you may not use this file except in compliance
++ * with the License. You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing,
++ * software distributed under the License is distributed on an
++ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
++ * KIND, either express or implied. See the License for the
++ * specific language governing permissions and limitations
++ * under the License.
++ */
++package org.apache.cxf.rs.security.jose.jwe;
++
++import java.security.interfaces.ECPublicKey;
++
++import org.apache.cxf.rs.security.jose.jwa.ContentAlgorithm;
++
++/**
++ * gov4j: contenuti AES_CBC_HMAC_SHA2 con 'ECDH-ES' diretto: la CEK (MAC_KEY || ENC_KEY) e' derivata
++ * dall'accordo di chiave, come in {@link EcdhAesGcmContentEncryptionAlgorithm} per AES GCM (RFC 7518, 4.6).
++ */
++public class EcdhAesCbcContentEncryptionAlgorithm extends AesCbcContentEncryptionAlgorithm {
++    private final EcdhHelper helper;
++
++    public EcdhAesCbcContentEncryptionAlgorithm(ECPublicKey peerPublicKey,
++                                                String curve,
++                                                String apuString,
++                                                String apvString,
++                                                ContentAlgorithm ctAlgo) {
++        super(ctAlgo, false);
++        helper = new EcdhHelper(peerPublicKey, curve, apuString, apvString, ctAlgo.getJwaName());
++    }
++    @Override
++    public byte[] getContentEncryptionKey(JweHeaders headers) {
++        return helper.getDerivedKey(headers);
++    }
++
++}
+--- apache-cxf-4.2.5-src/rt/rs/security/jose-parent/jose/src/main/java/org/apache/cxf/rs/security/jose/jwe/EcdhDirectKeyDecryptionAlgorithm.java
++++ apache-cxf-4.2.5-src/rt/rs/security/jose-parent/jose/src/main/java/org/apache/cxf/rs/security/jose/jwe/EcdhDirectKeyDecryptionAlgorithm.java
+@@ -22,6 +22,7 @@
+ 
+ import org.apache.cxf.rs.security.jose.common.JoseUtils;
+ import org.apache.cxf.rs.security.jose.jwa.ContentAlgorithm;
++import org.apache.cxf.rs.security.jose.jwa.KeyAlgorithm;
+ import org.apache.cxf.rs.security.jose.jwk.JsonWebKey;
+ import org.apache.cxf.rs.security.jose.jwk.JwkUtils;
+ 
+@@ -41,6 +42,13 @@
+         return getDecryptedContentEncryptionKeyFromHeaders(jweDecryptionInput.getJweHeaders(), privateKey);
+     }
+ 
++    // gov4j: senza ridefinizione restituiva 'dir', e JweJsonConsumer non trovava il destinatario 'ECDH-ES'
++    // nei JWE JSON (INVALID_JSON_JWE)
++    @Override
++    public KeyAlgorithm getAlgorithm() {
++        return KeyAlgorithm.ECDH_ES_DIRECT;
++    }
++
+     protected byte[] getDecryptedContentEncryptionKeyFromHeaders(JweHeaders headers, ECPrivateKey key) {
+         ContentAlgorithm jwtAlgo = headers.getContentEncryptionAlgorithm();
+         JsonWebKey publicJwk = headers.getJsonWebKey("epk");
+@@ -48,8 +56,9 @@
+         byte[] apuBytes = apuHeader == null ? null : JoseUtils.decode(apuHeader);
+         String apvHeader = (String) headers.getHeader("apv");
+         byte[] apvBytes = apvHeader == null ? null : JoseUtils.decode(apvHeader);
++        // gov4j: per AES_CBC_HMAC_SHA2 la CEK e' lunga il doppio della chiave AES
+         return JweUtils.getECDHKey(key, JwkUtils.toECPublicKey(publicJwk), apuBytes, apvBytes,
+-            jwtAlgo.getJwaName(), jwtAlgo.getKeySizeBits());
++            jwtAlgo.getJwaName(), JweUtils.getContentEncryptionKeySizeBits(jwtAlgo));
+     }
+ 
+ }
+--- apache-cxf-4.2.5-src/rt/rs/security/jose-parent/jose/src/main/java/org/apache/cxf/rs/security/jose/jwe/EcdhDirectKeyEncryptionAlgorithm.java
++++ apache-cxf-4.2.5-src/rt/rs/security/jose-parent/jose/src/main/java/org/apache/cxf/rs/security/jose/jwe/EcdhDirectKeyEncryptionAlgorithm.java
+@@ -18,10 +18,33 @@
+  */
+ package org.apache.cxf.rs.security.jose.jwe;
+ 
++import java.security.interfaces.ECPublicKey;
++
+ import org.apache.cxf.rs.security.jose.jwa.KeyAlgorithm;
+ 
+ public class EcdhDirectKeyEncryptionAlgorithm extends DirectKeyEncryptionAlgorithm {
+-    
++
++    // gov4j: chiave pubblica del destinatario e curva, utilizzate da JweUtils per derivare la CEK
++    private final ECPublicKey peerPublicKey;
++    private final String curve;
++
++    public EcdhDirectKeyEncryptionAlgorithm() {
++        this(null, null);
++    }
++
++    public EcdhDirectKeyEncryptionAlgorithm(ECPublicKey peerPublicKey, String curve) {
++        this.peerPublicKey = peerPublicKey;
++        this.curve = curve;
++    }
++
++    public ECPublicKey getPeerPublicKey() {
++        return peerPublicKey;
++    }
++
++    public String getCurve() {
++        return curve;
++    }
++
+     protected void checkKeyEncryptionAlgorithm(JweHeaders headers) {
+         headers.setKeyEncryptionAlgorithm(KeyAlgorithm.ECDH_ES_DIRECT);
+     }
+--- apache-cxf-4.2.5-src/rt/rs/security/jose-parent/jose/src/main/java/org/apache/cxf/rs/security/jose/jwe/EcdhHelper.java
++++ apache-cxf-4.2.5-src/rt/rs/security/jose-parent/jose/src/main/java/org/apache/cxf/rs/security/jose/jwe/EcdhHelper.java
+@@ -55,9 +55,12 @@
+         ECPublicKey publicKey = (ECPublicKey)pair.getPublic();
+         ECPrivateKey privateKey = (ECPrivateKey)pair.getPrivate();
+         KeyAlgorithm keyAlgo = headers.getKeyEncryptionAlgorithm();
+-        ContentAlgorithm contentAlgo = ContentAlgorithm.valueOf(ctAlgo);
++        // gov4j: getAlgorithm accetta i nomi JWA con il trattino (es. A128CBC-HS256), valueOf no
++        ContentAlgorithm contentAlgo = ContentAlgorithm.getAlgorithm(ctAlgo);
+         String algorithm = (KeyAlgorithm.isDirect(keyAlgo)) ? contentAlgo.getJwaName() : keyAlgo.getJwaName();
+-        int keySizeBits = (KeyAlgorithm.isDirect(keyAlgo)) ? contentAlgo.getKeySizeBits() : keyAlgo.getKeySizeBits();
++        // gov4j: per AES_CBC_HMAC_SHA2 la CEK e' lunga il doppio della chiave AES
++        int keySizeBits = (KeyAlgorithm.isDirect(keyAlgo)) ? JweUtils.getContentEncryptionKeySizeBits(contentAlgo)
++            : keyAlgo.getKeySizeBits();
+ 
+         if (apuBytes != null) {
+             headers.setHeader("apu", Base64UrlUtility.encode(apuBytes));
+--- apache-cxf-4.2.5-src/rt/rs/security/jose-parent/jose/src/main/java/org/apache/cxf/rs/security/jose/jwe/JweUtils.java
++++ apache-cxf-4.2.5-src/rt/rs/security/jose-parent/jose/src/main/java/org/apache/cxf/rs/security/jose/jwe/JweUtils.java
+@@ -147,7 +147,8 @@
+             keyEncryptionProvider = getSecretKeyEncryptionAlgorithm(JwkUtils.toSecretKey(jwk, keyAlgo),
+                                                                     keyAlgo);
+         } else if (keyAlgo == KeyAlgorithm.ECDH_ES_DIRECT) {
+-            return new EcdhDirectKeyEncryptionAlgorithm();
++            // gov4j: la chiave pubblica del destinatario serve a derivare la CEK (RFC 7518, 4.6)
++            return new EcdhDirectKeyEncryptionAlgorithm(JwkUtils.toECPublicKey(jwk), getEcCurve(jwk));
+         } else {
+             ContentAlgorithm ctAlgo = null;
+             Message m = PhaseInterceptorChain.getCurrentMessage();
+@@ -179,8 +180,15 @@
+             if (m != null) {
+                 ctAlgo = getContentAlgo((String)m.get(JoseConstants.RSSEC_ENCRYPTION_CONTENT_ALGORITHM));
+             }
+-            String curve = props == null ? JsonWebKey.EC_CURVE_P256
+-                : props.getProperty(JoseConstants.RSSEC_EC_CURVE, JsonWebKey.EC_CURVE_P256);
++            // gov4j: in assenza della proprieta' la curva viene ricavata dalla chiave, invece di assumere P-256
++            String curve = props == null ? null : props.getProperty(JoseConstants.RSSEC_EC_CURVE);
++            if (curve == null) {
++                curve = getEcCurve((ECPublicKey)key);
++            }
++            if (algo == KeyAlgorithm.ECDH_ES_DIRECT) {
++                // gov4j: con 'ECDH-ES' la CEK e' derivata dall'accordo di chiave e non viene cifrata (RFC 7518, 4.6)
++                return new EcdhDirectKeyEncryptionAlgorithm((ECPublicKey)key, curve);
++            }
+             return new EcdhAesWrapKeyEncryptionAlgorithm((ECPublicKey)key,
+                                                          curve,
+                                                          algo,
+@@ -327,7 +335,7 @@
+                 curve = JsonWebKey.EC_CURVE_P256;
+             }
+             ECPublicKey ecKey = JwkUtils.toECPublicKey(key);
+-            return new EcdhDirectKeyJweEncryption(ecKey, curve, ctAlgo);
++            return createEcdhDirectKeyJweEncryption(ecKey, curve, ctAlgo);
+         }
+         throw new JweException(JweException.Error.INVALID_KEY_ALGORITHM);
+     }
+@@ -360,7 +368,7 @@
+     public static JweDecryption getEcDirectKeyJweDecryption(JsonWebKey key, ContentAlgorithm ctAlgo) {
+         if (AlgorithmUtils.isEcdhEsDirect(key.getAlgorithm())) {
+             ECPrivateKey ecKey = JwkUtils.toECPrivateKey(key);
+-            return new EcdhDirectKeyJweDecryption(ecKey, ctAlgo);
++            return createEcdhDirectKeyJweDecryption(ecKey, ctAlgo);
+         }
+         throw new JweException(JweException.Error.INVALID_KEY_ALGORITHM);
+     }
+@@ -649,6 +657,11 @@
+         KeyEncryptionProvider keyEncryptionProvider = getKeyEncryptionProvider(key, 
+             headers.getKeyEncryptionAlgorithm());
+         ContentAlgorithm contentEncryptionAlgo = headers.getContentEncryptionAlgorithm();
++        JweEncryptionProvider ecdhDirect = getEcdhDirectKeyJweEncryption(keyEncryptionProvider, contentEncryptionAlgo);
++        if (ecdhDirect != null) {
++            // gov4j: con 'ECDH-ES' la CEK e' sempre derivata, anche per i contenuti AES_CBC_HMAC_SHA2
++            return ecdhDirect;
++        }
+         if (AlgorithmUtils.isAesCbcHmac(contentEncryptionAlgo.getJwaName())) {
+             if (!(contentEncryptionProvider instanceof AesCbcContentEncryptionAlgorithm)) {
+                 throw new JweException(Error.INVALID_CONTENT_ALGORITHM);
+@@ -674,6 +687,11 @@
+         KeyEncryptionProvider keyEncryptionProvider = getKeyEncryptionProvider(key, 
+             headers.getKeyEncryptionAlgorithm());
+         ContentAlgorithm contentEncryptionAlgo = headers.getContentEncryptionAlgorithm();
++        JweEncryptionProvider ecdhDirect = getEcdhDirectKeyJweEncryption(keyEncryptionProvider, contentEncryptionAlgo);
++        if (ecdhDirect != null) {
++            // gov4j: con 'ECDH-ES' la CEK e' sempre derivata, anche per i contenuti AES_CBC_HMAC_SHA2
++            return ecdhDirect;
++        }
+         if (AlgorithmUtils.isAesCbcHmac(contentEncryptionAlgo.getJwaName())) {
+             return new AesCbcHmacJweEncryption(contentEncryptionAlgo, keyEncryptionProvider, generateCekOnce);
+         }
+@@ -695,8 +713,12 @@
+             curve = JsonWebKey.EC_CURVE_P256;
+         }
+         ECPublicKey ecKey = JwkUtils.toECPublicKey(key);
+-        return new EcdhAesGcmContentEncryptionAlgorithm(ecKey, curve, null, null, 
+-            headers.getContentEncryptionAlgorithm());
++        ContentAlgorithm ctAlgo = headers.getContentEncryptionAlgorithm();
++        if (AlgorithmUtils.isAesCbcHmac(ctAlgo.getJwaName())) {
++            // gov4j: contenuti AES_CBC_HMAC_SHA2 con 'ECDH-ES'
++            return new EcdhAesCbcContentEncryptionAlgorithm(ecKey, curve, null, null, ctAlgo);
++        }
++        return new EcdhAesGcmContentEncryptionAlgorithm(ecKey, curve, null, null, ctAlgo);
+     }
+     public static JweEncryptionProvider createJweEncryptionProvider(KeyEncryptionProvider keyEncryptionProvider,
+                                                                     ContentAlgorithm contentEncryptionAlgo,
+@@ -715,6 +737,11 @@
+                                                                     JweHeaders headers,
+                                                                     boolean generateCekOnce) {
+         ContentAlgorithm contentEncryptionAlgo = headers.getContentEncryptionAlgorithm();
++        JweEncryptionProvider ecdhDirect = getEcdhDirectKeyJweEncryption(keyEncryptionProvider, contentEncryptionAlgo);
++        if (ecdhDirect != null) {
++            // gov4j: con 'ECDH-ES' la CEK non e' casuale ma derivata dall'accordo di chiave (RFC 7518, 4.6)
++            return ecdhDirect;
++        }
+         if (AlgorithmUtils.isAesCbcHmac(contentEncryptionAlgo.getJwaName())) {
+             return new AesCbcHmacJweEncryption(contentEncryptionAlgo, keyEncryptionProvider, generateCekOnce);
+         }
+@@ -847,15 +874,28 @@
+                          suppPubInfo.length);
+ 
+ 
+-        byte[] concatKDF = new byte[36 + otherInfo.length];
+-        concatKDF[3] = 1;
++        // gov4j: Concat KDF secondo NIST SP 800-56A 5.8.1, richiamato da RFC 7518 4.6.2.
++        // La lunghezza di Z dipende dalla curva (32 byte per P-256, 48 per P-384, 66 per P-521): il buffer
++        // dimensionato su 32 byte rendeva la derivazione errata su P-384 e falliva su P-521.
++        // Ogni round SHA-256 produce 256 bit: per chiavi piu' lunghe (A192CBC-HS384, A256CBC-HS512 con 'ECDH-ES')
++        // i round si ripetono, incrementando il contatore, e le uscite vengono concatenate.
++        byte[] concatKDF = new byte[4 + keyZ.length + otherInfo.length];
+         System.arraycopy(keyZ, 0, concatKDF, 4, keyZ.length);
+-        System.arraycopy(otherInfo, 0, concatKDF, 36, otherInfo.length);
++        System.arraycopy(otherInfo, 0, concatKDF, 4 + keyZ.length, otherInfo.length);
++        int keyLen = algoKeyBitLen / 8;
++        byte[] derivedKey = new byte[keyLen];
++        int offset = 0;
+         try {
+-            byte[] round1Hash = MessageDigestUtils.createDigest(concatKDF, MessageDigestUtils.ALGO_SHA_256);
+-            return Arrays.copyOf(round1Hash, algoKeyBitLen / 8);
++            for (int counter = 1; offset < keyLen; counter++) {
++                System.arraycopy(datalenToBytes(counter), 0, concatKDF, 0, 4);
++                byte[] roundHash = MessageDigestUtils.createDigest(concatKDF, MessageDigestUtils.ALGO_SHA_256);
++                int len = Math.min(roundHash.length, keyLen - offset);
++                System.arraycopy(roundHash, 0, derivedKey, offset, len);
++                offset += len;
++            }
++            return derivedKey;
+         } catch (Exception ex) {
+-            LOG.warning("Derived key calculation problem: round hash1 error");
++            LOG.warning("Derived key calculation problem: round hash error");
+             throw new JweException(JweException.Error.KEY_ENCRYPTION_FAILURE, ex);
+         }
+     }
+@@ -1071,4 +1111,78 @@
+         }
+         return null;
+     }
++
++    /**
++     * Restituisce la lunghezza in bit della CEK dell'algoritmo di contenuto indicato.
++     *
++     * Per gli algoritmi AES_CBC_HMAC_SHA2 la CEK e' la concatenazione di MAC_KEY ed ENC_KEY (RFC 7518, 5.2.2.1)
++     * ed e' lunga il doppio della chiave AES restituita da 'ContentAlgorithm.getKeySizeBits()': e' il valore
++     * da usare come 'keydatalen' nella derivazione della chiave con 'ECDH-ES' (RFC 7518, 4.6.2).
++     */
++    public static int getContentEncryptionKeySizeBits(ContentAlgorithm ctAlgo) {
++        if (AlgorithmUtils.isAesCbcHmac(ctAlgo.getJwaName())) {
++            return AesCbcContentEncryptionAlgorithm.getFullCekKeySize(ctAlgo.getJwaName()) * 8;
++        }
++        return ctAlgo.getKeySizeBits();
++    }
++
++    /**
++     * Restituisce il nome JWA della curva della chiave EC indicata (P-256, P-384, P-521).
++     */
++    public static String getEcCurve(ECPublicKey key) {
++        int fieldSize = key.getParams().getCurve().getField().getFieldSize();
++        switch (fieldSize) {
++        case 256:
++            return JsonWebKey.EC_CURVE_P256;
++        case 384:
++            return JsonWebKey.EC_CURVE_P384;
++        case 521:
++            return JsonWebKey.EC_CURVE_P521;
++        default:
++            LOG.warning("Unsupported EC curve with field size " + fieldSize);
++            throw new JweException(JweException.Error.KEY_ENCRYPTION_FAILURE);
++        }
++    }
++
++    private static String getEcCurve(JsonWebKey jwk) {
++        String curve = jwk.getStringProperty(JsonWebKey.EC_CURVE);
++        return curve != null ? curve : JsonWebKey.EC_CURVE_P256;
++    }
++
++    /**
++     * Crea il provider di cifratura per 'ECDH-ES' con accordo di chiave diretto: la CEK viene derivata dalla
++     * chiave pubblica del destinatario e da una chiave effimera, sia per i contenuti AES GCM sia per quelli
++     * AES_CBC_HMAC_SHA2 (RFC 7518, 4.6).
++     */
++    public static JweEncryption createEcdhDirectKeyJweEncryption(ECPublicKey peerPublicKey,
++                                                                 String curve,
++                                                                 ContentAlgorithm ctAlgo) {
++        if (AlgorithmUtils.isAesCbcHmac(ctAlgo.getJwaName())) {
++            return new AesCbcHmacJweEncryption(new EcdhDirectKeyEncryptionAlgorithm(peerPublicKey, curve),
++                new EcdhAesCbcContentEncryptionAlgorithm(peerPublicKey, curve, null, null, ctAlgo));
++        }
++        return new EcdhDirectKeyJweEncryption(peerPublicKey, curve, ctAlgo);
++    }
++
++    /**
++     * Crea il provider di decifratura per 'ECDH-ES' con accordo di chiave diretto, sia per i contenuti AES GCM
++     * sia per quelli AES_CBC_HMAC_SHA2.
++     */
++    public static JweDecryption createEcdhDirectKeyJweDecryption(ECPrivateKey privateKey, ContentAlgorithm ctAlgo) {
++        if (ctAlgo != null && AlgorithmUtils.isAesCbcHmac(ctAlgo.getJwaName())) {
++            return new AesCbcHmacJweDecryption(new EcdhDirectKeyDecryptionAlgorithm(privateKey), ctAlgo);
++        }
++        return new EcdhDirectKeyJweDecryption(privateKey, ctAlgo);
++    }
++
++    private static JweEncryptionProvider getEcdhDirectKeyJweEncryption(KeyEncryptionProvider keyEncryptionProvider,
++                                                                       ContentAlgorithm ctAlgo) {
++        if (keyEncryptionProvider instanceof EcdhDirectKeyEncryptionAlgorithm) {
++            EcdhDirectKeyEncryptionAlgorithm ecdh = (EcdhDirectKeyEncryptionAlgorithm)keyEncryptionProvider;
++            if (ecdh.getPeerPublicKey() != null) {
++                return createEcdhDirectKeyJweEncryption(ecdh.getPeerPublicKey(), ecdh.getCurve(), ctAlgo);
++            }
++        }
++        return null;
++    }
+ }
+--- apache-cxf-4.2.5-src/rt/rs/security/jose-parent/jose/src/test/java/org/apache/cxf/rs/security/jose/jwa/JwaDecryptRfcConformanceTest.java
++++ apache-cxf-4.2.5-src/rt/rs/security/jose-parent/jose/src/test/java/org/apache/cxf/rs/security/jose/jwa/JwaDecryptRfcConformanceTest.java
+@@ -70,6 +70,22 @@
+         test("/jwe/ec.p-256.ecdh-es.a128gcm.json.jwe");
+     }
+ 
++    // gov4j: 'ECDH-ES' diretto con contenuti AES_CBC_HMAC_SHA2 (vettori gia' presenti nelle risorse)
++    @Test
++    public void testEcdhDirectA128CbcJweCompact() throws Exception {
++        test("/jwe/ec.p-256.ecdh-es.a128cbc-hs256.compact.jwe");
++    }
++
++    @Test
++    public void testEcdhDirectA128CbcJweJsonFlattened() throws Exception {
++        test("/jwe/ec.p-256.ecdh-es.a128cbc-hs256.json.flattened.jwe");
++    }
++
++    @Test
++    public void testEcdhDirectA128CbcJweJson() throws Exception {
++        test("/jwe/ec.p-256.ecdh-es.a128cbc-hs256.json.jwe");
++    }
++
+     @Test
+     public void testEcdhA128KwA128GcmJweCompact() throws Exception {
+         test("/jwe/ec.p-256.ecdh-es+a128kw.a128gcm.compact.jwe");
+--- apache-cxf-4.2.5-src/rt/rs/security/jose-parent/jose/src/test/java/org/apache/cxf/rs/security/jose/jwe/JweRfc7518Gov4jTest.java
++++ apache-cxf-4.2.5-src/rt/rs/security/jose-parent/jose/src/test/java/org/apache/cxf/rs/security/jose/jwe/JweRfc7518Gov4jTest.java
+@@ -0,0 +1,152 @@
++/**
++ * Licensed to the Apache Software Foundation (ASF) under one
++ * or more contributor license agreements. See the NOTICE file
++ * distributed with this work for additional information
++ * regarding copyright ownership. The ASF licenses this file
++ * to you under the Apache License, Version 2.0 (the
++ * "License"); you may not use this file except in compliance
++ * with the License. You may obtain a copy of the License at
++ *
++ * http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing,
++ * software distributed under the License is distributed on an
++ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
++ * KIND, either express or implied. See the License for the
++ * specific language governing permissions and limitations
++ * under the License.
++ */
++package org.apache.cxf.rs.security.jose.jwe;
++
++import java.nio.charset.StandardCharsets;
++import java.security.KeyPair;
++import java.security.KeyPairGenerator;
++import java.security.interfaces.ECPrivateKey;
++import java.security.interfaces.ECPublicKey;
++import java.security.spec.ECGenParameterSpec;
++
++import org.apache.cxf.common.util.Base64UrlUtility;
++import org.apache.cxf.rs.security.jose.jwa.AlgorithmUtils;
++import org.apache.cxf.rs.security.jose.jwa.ContentAlgorithm;
++import org.apache.cxf.rs.security.jose.jwa.KeyAlgorithm;
++import org.apache.cxf.rs.security.jose.jwk.JsonWebKey;
++import org.apache.cxf.rt.security.crypto.CryptoUtils;
++
++import org.junit.Test;
++
++import static org.junit.Assert.assertEquals;
++
++/**
++ * gov4j: verifiche di conformita' a RFC 7518 introdotte con la patch 'sorgenti_jose_rfc7518.patch':
++ * Concat KDF su tutte le curve, lunghezza del tag AES_CBC_HMAC_SHA2, 'ECDH-ES' diretto con ogni algoritmo
++ * di contenuto e a partire da una chiave pubblica.
++ * L'interoperabilita' con altre librerie JOSE e' verificata dai test di GovWay.
++ */
++public class JweRfc7518Gov4jTest {
++
++    private static final String PAYLOAD = "{\"verifica\":\"rfc7518\"}";
++    private static final String[] CURVES = {"secp256r1", "secp384r1", "secp521r1"};
++    private static final String[] JWA_CURVES = {JsonWebKey.EC_CURVE_P256, JsonWebKey.EC_CURVE_P384,
++        JsonWebKey.EC_CURVE_P521};
++
++    @Test
++    public void testEcdhAllCurvesAllContentAlgorithms() throws Exception {
++        KeyAlgorithm[] keyAlgos = {KeyAlgorithm.ECDH_ES_DIRECT, KeyAlgorithm.ECDH_ES_A128KW,
++            KeyAlgorithm.ECDH_ES_A192KW, KeyAlgorithm.ECDH_ES_A256KW};
++        for (int i = 0; i < CURVES.length; i++) {
++            KeyPair kp = generateEcKeyPair(CURVES[i]);
++            for (KeyAlgorithm keyAlgo : keyAlgos) {
++                for (ContentAlgorithm ctAlgo : ContentAlgorithm.values()) {
++                    // percorso con chiave pubblica: la curva e' ricavata dalla chiave
++                    JweEncryptionProvider enc = JweUtils.createJweEncryptionProvider(kp.getPublic(), keyAlgo,
++                        ctAlgo, null);
++                    String jwe = new JweCompactProducer(new JweHeaders(keyAlgo, ctAlgo), PAYLOAD).encryptWith(enc);
++                    JweCompactConsumer consumer = new JweCompactConsumer(jwe);
++                    String label = keyAlgo.getJwaName() + "/" + ctAlgo.getJwaName() + "/" + JWA_CURVES[i];
++                    assertEquals(label, JWA_CURVES[i],
++                        consumer.getJweHeaders().getJsonWebKey("epk").getStringProperty(JsonWebKey.EC_CURVE));
++                    if (KeyAlgorithm.ECDH_ES_DIRECT == keyAlgo) {
++                        assertEquals(label, 0, consumer.getEncryptedContentEncryptionKey().length);
++                    }
++                    JweDecryptionProvider dec = JweUtils.createJweDecryptionProvider(kp.getPrivate(), keyAlgo,
++                        ctAlgo);
++                    assertEquals(label, PAYLOAD, dec.decrypt(jwe).getContentText());
++                }
++            }
++        }
++    }
++
++    @Test
++    public void testEcdhDirectFactories() throws Exception {
++        for (int i = 0; i < CURVES.length; i++) {
++            KeyPair kp = generateEcKeyPair(CURVES[i]);
++            for (ContentAlgorithm ctAlgo : ContentAlgorithm.values()) {
++                JweEncryption enc = JweUtils.createEcdhDirectKeyJweEncryption((ECPublicKey)kp.getPublic(),
++                    JWA_CURVES[i], ctAlgo);
++                String jwe = new JweCompactProducer(new JweHeaders(KeyAlgorithm.ECDH_ES_DIRECT, ctAlgo), PAYLOAD)
++                    .encryptWith(enc);
++                JweDecryption dec = JweUtils.createEcdhDirectKeyJweDecryption(
++                    (ECPrivateKey)kp.getPrivate(), ctAlgo);
++                assertEquals(ctAlgo.getJwaName() + "/" + JWA_CURVES[i], PAYLOAD, dec.decrypt(jwe).getContentText());
++            }
++        }
++    }
++
++    @Test
++    public void testEcdhDirectJson() throws Exception {
++        for (int i = 0; i < CURVES.length; i++) {
++            KeyPair kp = generateEcKeyPair(CURVES[i]);
++            for (ContentAlgorithm ctAlgo : ContentAlgorithm.values()) {
++                JweEncryptionProvider enc = JweUtils.createJweEncryptionProvider(kp.getPublic(),
++                    KeyAlgorithm.ECDH_ES_DIRECT, ctAlgo, null);
++                JweHeaders protectedHeaders = new JweHeaders(ctAlgo);
++                JweHeaders sharedUnprotectedHeaders = new JweHeaders();
++                sharedUnprotectedHeaders.setKeyEncryptionAlgorithm(KeyAlgorithm.ECDH_ES_DIRECT);
++                String jwe = new JweJsonProducer(protectedHeaders, sharedUnprotectedHeaders,
++                    PAYLOAD.getBytes(StandardCharsets.UTF_8)).encryptWith(enc);
++                JweDecryptionProvider dec = JweUtils.createJweDecryptionProvider(kp.getPrivate(),
++                    KeyAlgorithm.ECDH_ES_DIRECT, ctAlgo);
++                assertEquals(ctAlgo.getJwaName() + "/" + JWA_CURVES[i], PAYLOAD,
++                    new JweJsonConsumer(jwe).decryptWith(dec).getContentText());
++            }
++        }
++    }
++
++    @Test
++    public void testAesCbcHmacTagLength() throws Exception {
++        ContentAlgorithm[] algos = {ContentAlgorithm.A128CBC_HS256, ContentAlgorithm.A192CBC_HS384,
++            ContentAlgorithm.A256CBC_HS512};
++        int[] tagLengths = {16, 24, 32};
++        for (int i = 0; i < algos.length; i++) {
++            byte[] cek = CryptoUtils.generateSecureRandomBytes(
++                JweUtils.getContentEncryptionKeySizeBits(algos[i]) / 8);
++            JweEncryptionProvider enc = JweUtils.getDirectKeyJweEncryption(cek, algos[i]);
++            String jwe = new JweCompactProducer(new JweHeaders(KeyAlgorithm.DIRECT, algos[i]), PAYLOAD)
++                .encryptWith(enc);
++            String[] parts = jwe.split("\\.");
++            assertEquals(algos[i].getJwaName(), tagLengths[i], Base64UrlUtility.decode(parts[4]).length);
++            JweDecryptionProvider dec = JweUtils.getDirectKeyJweDecryption(cek, algos[i]);
++            assertEquals(algos[i].getJwaName(), PAYLOAD, new String(dec.decrypt(jwe).getContent(),
++                StandardCharsets.UTF_8));
++        }
++    }
++
++    @Test
++    public void testContentEncryptionKeySize() throws Exception {
++        for (ContentAlgorithm ctAlgo : ContentAlgorithm.values()) {
++            int expected = AlgorithmUtils.isAesCbcHmac(ctAlgo.getJwaName()) ? ctAlgo.getKeySizeBits() * 2
++                : ctAlgo.getKeySizeBits();
++            assertEquals(ctAlgo.getJwaName(), expected, JweUtils.getContentEncryptionKeySizeBits(ctAlgo));
++        }
++        // la CEK AES_CBC_HMAC_SHA2 viene generata indipendentemente dal KeyGenerator AES del provider
++        byte[] cek = new AesCbcContentEncryptionAlgorithm(ContentAlgorithm.A256CBC_HS512, false)
++            .getContentEncryptionKey(new JweHeaders(KeyAlgorithm.DIRECT, ContentAlgorithm.A256CBC_HS512));
++        assertEquals(64, cek.length);
++    }
++
++    private static KeyPair generateEcKeyPair(String curve) throws Exception {
++        KeyPairGenerator g = KeyPairGenerator.getInstance("EC");
++        g.initialize(new ECGenParameterSpec(curve));
++        return g.generateKeyPair();
++    }
++}

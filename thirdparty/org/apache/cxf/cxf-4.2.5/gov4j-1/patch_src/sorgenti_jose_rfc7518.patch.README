@@ -1,0 +1,52 @@
+Sono stati corretti alcuni algoritmi JWE non conformi a RFC 7518, che impedivano l'interoperabilità con le altre librerie JOSE.
+La patch va applicata dopo 'sorgenti_jose.patch' e 'sorgenti_jose_oaep.patch'.
+
+CONTESTO
+Il confronto con Nimbus JOSE+JWT su tutte le combinazioni di algoritmi di chiave, algoritmi di contenuto e curve ha evidenziato
+i seguenti difetti; i JWS e gli altri JWE erano già interoperabili.
+1) Concat KDF (ECDH-ES e ECDH-ES+A*KW): 'JweUtils.calculateDerivedKey' dimensionava il buffer su Z di 32 byte, valido solo per P-256.
+   Su P-384 la chiave derivata era errata, su P-521 il calcolo falliva con ArrayIndexOutOfBoundsException. Inoltre eseguiva un solo
+   round SHA-256, insufficiente per chiavi oltre 256 bit.
+2) A192CBC-HS384 e A256CBC-HS512: 'AesCbcHmacJweEncryption.signAndGetTag' troncava sempre il tag a 16 byte, mentre RFC 7518
+   (5.2.4 e 5.2.5) prevede 24 e 32 byte. Nessun JWE con questi algoritmi era interoperabile. Senza BouncyCastle la CEK non veniva
+   neppure generata, perché il KeyGenerator AES di SunJCE rifiuta chiavi di 384 e 512 bit.
+3) ECDH-ES diretto con i contenuti AES_CBC_HMAC_SHA2: non supportato (INVALID_CONTENT_ALGORITHM); la lunghezza della chiave derivata
+   era inoltre quella della sola chiave AES, mentre la CEK è lunga il doppio.
+4) ECDH-ES diretto a partire da una chiave pubblica (keystore, truststore, certificato o proprietà): 'getPublicKeyEncryptionProvider'
+   restituiva un algoritmo di key wrapping e la cifratura falliva con 'IllegalArgumentException: Missing argument'. La curva veniva
+   inoltre assunta P-256 se non indicata nelle proprietà, anche con chiavi P-384 o P-521.
+5) ECDH-ES diretto in serializzazione JSON: 'EcdhDirectKeyDecryptionAlgorithm.getAlgorithm' restituiva 'dir', quindi
+   'JweJsonConsumer' non trovava il destinatario 'ECDH-ES' e la decifratura falliva con INVALID_JSON_JWE.
+
+MODIFICHE
+- 'JweUtils':
+  - 'calculateDerivedKey': Concat KDF secondo NIST SP 800-56A 5.8.1, con la lunghezza reale di Z e più round quando la chiave
+    supera i 256 bit (punto 1);
+  - 'getPublicKeyEncryptionProvider': con 'ECDH-ES' restituisce 'EcdhDirectKeyEncryptionAlgorithm' con la chiave del destinatario;
+    la curva, se non indicata nelle proprietà, viene ricavata dalla chiave (punto 4);
+  - 'createJweEncryptionProvider': se l'algoritmo di chiave è 'ECDH-ES' con la chiave del destinatario, la CEK viene derivata
+    dall'accordo di chiave invece di essere casuale (punti 3 e 4); lo stesso per i provider creati da JWK;
+  - nuovi metodi pubblici 'getContentEncryptionKeySizeBits', 'getEcCurve', 'createEcdhDirectKeyJweEncryption' e
+    'createEcdhDirectKeyJweDecryption'.
+- 'AesCbcHmacJweEncryption.signAndGetTag': il tag è lungo metà dell'output HMAC (punto 2).
+- 'AbstractContentEncryptionAlgorithm' e 'AesCbcContentEncryptionAlgorithm': la CEK AES_CBC_HMAC_SHA2 viene generata come sequenza
+  casuale e non tramite il KeyGenerator AES, quindi indipendentemente dal provider (punto 2).
+- Nuova classe 'EcdhAesCbcContentEncryptionAlgorithm': contenuti AES_CBC_HMAC_SHA2 con ECDH-ES diretto (punto 3).
+- 'EcdhDirectKeyEncryptionAlgorithm': può conservare la chiave pubblica del destinatario e la curva (punto 4).
+- 'EcdhHelper' e 'EcdhDirectKeyDecryptionAlgorithm': lunghezza della chiave derivata pari alla CEK completa; 'EcdhHelper' usa
+  'ContentAlgorithm.getAlgorithm', che accetta i nomi JWA con il trattino (A128CBC-HS256), al posto di 'valueOf' (punto 3).
+- 'EcdhDirectKeyDecryptionAlgorithm.getAlgorithm': restituisce 'ECDH-ES' (punto 5).
+
+TEST
+- Nuova classe 'JweRfc7518Gov4jTest': ECDH-ES (diretto e +A*KW) su P-256, P-384 e P-521 con tutti gli algoritmi di contenuto,
+  factory ECDH-ES diretto, ECDH-ES diretto in JSON, lunghezza del tag AES_CBC_HMAC_SHA2, lunghezza della CEK.
+- 'JwaDecryptRfcConformanceTest': aggiunti i casi ECDH-ES + A128CBC-HS256, i cui vettori erano già presenti nelle risorse
+  (src/test/resources/jwe/ec.p-256.ecdh-es.a128cbc-hs256.*) ma non utilizzati, perché fallivano.
+L'interoperabilità con Nimbus è verificata dai test di GovWay.
+
+NOTA SULLA COMPATIBILITA'
+I JWE prodotti in precedenza con questi algoritmi non erano conformi e non vengono più accettati: A192CBC-HS384 e A256CBC-HS512
+(tag di 16 byte) ed ECDH-ES, diretto e +A*KW, su P-384. Le altre combinazioni, compreso ECDH-ES su P-256 con A128GCM, A192GCM
+e A256GCM, producono lo stesso formato di prima.
+
+- Per localizzare le classi: cd rt/rs/security/jose-parent/jose/ ; grep -rln "gov4j" src

@@ -1,0 +1,18 @@
+ NOTA: Utilizzare java 17 come compilazione
+
+wget https://archive.apache.org/dist/cxf/4.2.5/apache-cxf-4.2.5-src.tar.gz
+tar xzf apache-cxf-4.2.5-src.tar.gz
+
+patch -p0 < sorgenti.patch
+cd apache-cxf-4.2.5-src/core/
+mvn install
+mvn javadoc:javadoc
+cd ../../
+
+patch -p0 < sorgenti_jose.patch
+patch -p0 < sorgenti_jose_oaep.patch
+patch -p0 < sorgenti_jose_rfc7518.patch
+cd apache-cxf-4.2.5-src/rt/rs/security/jose-parent/jose
+mvn install
+mvn javadoc:javadoc
+cd ../../../../../../
